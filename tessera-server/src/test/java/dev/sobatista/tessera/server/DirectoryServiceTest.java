@@ -72,6 +72,46 @@ class DirectoryServiceTest {
   }
 
   @Test
+  void loginPurgesExpiredSessionsButKeepsLiveOnes() {
+    MutableClock clock = new MutableClock();
+    DirectoryService timed = new DirectoryService(1_000, clock);
+    char[] pw = "correct horse battery".toCharArray();
+    timed.register("alice", pw.clone(), Identity.generate("alice").publicIdentity());
+    for (int i = 0; i < 5; i++) {
+      timed.login("alice", pw.clone());
+    }
+    assertEquals(5, timed.sessionCount());
+    clock.advance(Duration.ofHours(7));
+    String live = timed.login("alice", pw.clone());
+    assertEquals(6, timed.sessionCount()); // the first five are still within their 12h
+    clock.advance(Duration.ofHours(6)); // the first five are now expired, `live` is 6h old
+    String fresh = timed.login("alice", pw.clone());
+    assertEquals(2, timed.sessionCount());
+    timed.myAlbums(live);
+    timed.myAlbums(fresh);
+    clock.advance(Duration.ofHours(13));
+    timed.login("alice", pw.clone());
+    assertEquals(1, timed.sessionCount());
+  }
+
+  @Test
+  void sessionExactlyAtExpiryIsKeptAndOneNanoLaterIsPurged() {
+    MutableClock clock = new MutableClock();
+    DirectoryService timed = new DirectoryService(1_000, clock);
+    char[] pw = "correct horse battery".toCharArray();
+    timed.register("alice", pw.clone(), Identity.generate("alice").publicIdentity());
+    String old = timed.login("alice", pw.clone());
+    clock.advance(Duration.ofHours(12)); // exactly SESSION_TTL: expires == now
+    timed.login("alice", pw.clone());
+    assertEquals(2, timed.sessionCount());
+    timed.myAlbums(old);
+    clock.advance(Duration.ofNanos(1));
+    timed.login("alice", pw.clone());
+    assertEquals(2, timed.sessionCount()); // old purged; the previous new one and this one remain
+    assertEquals(UNAUTHENTICATED, assertThrows(DirectoryException.class, () -> timed.myAlbums(old)).reason());
+  }
+
+  @Test
   void nonMembersCannotEvenSeeThatAnAlbumExists() {
     String alice = signUp("alice");
     String eve = signUp("eve");

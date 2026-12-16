@@ -5,6 +5,9 @@ All notable changes to Tessera are documented here. The format follows
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
+### Fixed
+- Directory server: expired sessions are purged on login, so tokens that are never presented again no longer
+  accumulate in memory.
 
 ## [0.1.0] - 2026-10-11
 ### Added

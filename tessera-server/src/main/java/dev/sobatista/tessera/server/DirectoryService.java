@@ -122,6 +122,7 @@ public final class DirectoryService implements Directory {
       if (!ok) {
         throw new DirectoryException(UNAUTHENTICATED, "wrong user id or password"); // never says which
       }
+      purgeExpiredSessions();
       byte[] token = new byte[32];
       RANDOM.nextBytes(token);
       String encoded = Base64.getUrlEncoder().withoutPadding().encodeToString(token);
@@ -245,6 +246,17 @@ public final class DirectoryService implements Directory {
   }
 
   // ---------------------------------------------------------------- checks
+
+  /** Drops sessions past their expiry, so tokens that are never presented again don't pile up. Caller holds the lock. */
+  private void purgeExpiredSessions() {
+    Instant now = clock.instant();
+    sessions.values().removeIf(session -> now.isAfter(session.expires()));
+  }
+
+  /** Number of stored sessions, expired or not. For tests. */
+  synchronized int sessionCount() {
+    return sessions.size();
+  }
 
   private String caller(String token) {
     Session session = token == null ? null : sessions.get(token);
