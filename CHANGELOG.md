@@ -6,9 +6,12 @@ All notable changes to Tessera are documented here. The format follows
 
 ## [Unreleased]
 ### Added
-- Directory server: a per-user cap of 20 live sessions (oldest evicted first) and login throttling (10 attempts
-  per user id per minute, success or not), so an authenticated user — or anyone holding valid credentials — can no
-  longer create unlimited sessions or flood the directory's PBKDF2 derivation.
+- Directory server: a per-user cap of 20 live sessions (oldest evicted first), so an authenticated user can no
+  longer create unlimited sessions.
+- HTTP server: login throttling of 10 attempts per minute per **client address** (checked before the request body
+  is even read), so a flood of login attempts can't hammer the directory's PBKDF2 derivation. Keyed on the address,
+  not the user id named in the request — that id is attacker-controlled and often public, so throttling by it would
+  let anyone lock a real account out of login indefinitely.
 
 ### Fixed
 - Directory server: expired sessions are purged on login, so tokens that are never presented again no longer

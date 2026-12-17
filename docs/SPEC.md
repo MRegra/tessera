@@ -36,9 +36,12 @@ disagree, that's a bug.
 - **Sign up**: the member generates their identity locally, registers (user id, password, public identity), logs in.
   Passwords are ≥ 10 characters; the directory stores PBKDF2-HMAC-SHA256 (600,000 iterations, 16-byte salt).
 - **Log in**: returns a random 256-bit session token, valid 12 hours. A wrong password and an unknown user produce the
-  same error and take the same time. A user id is capped at 20 live sessions, oldest evicted first, and throttled to
-  10 login attempts per minute (success or not), so a flood of logins can't pile up sessions or hammer the PBKDF2
-  derivation behind the directory's single lock.
+  same error and take the same time. A user id is capped at 20 live sessions, oldest evicted first, so a flood of
+  successful logins can't pile them up. Over HTTP, the server also caps each **client address** to 10 login attempts
+  per minute, checked before the request is even read, so a flood of attempts — against one user id or many — can't
+  hammer the PBKDF2 derivation behind the directory's single lock. The throttle is keyed on the address rather than
+  the user id the request names, because that id is attacker-controlled and often public: an id-keyed throttle would
+  let anyone lock a real account out of login for good.
 - **Create album**: the client generates the epoch-1 key and sends it wrapped for itself. The caller is the owner and
   the first member.
 - **Invite** (owner): the owner wraps **every epoch** it holds for the new member, so they can read the album's whole

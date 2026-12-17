@@ -10,6 +10,8 @@ import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
+import java.time.Clock;
+import java.time.Duration;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.regex.Matcher;
@@ -39,6 +41,11 @@ import java.util.regex.Pattern;
 public final class TesseraServer implements AutoCloseable {
 
   private static final int MAX_BODY = 1 << 20;
+  /** Login throttling: caps how many login attempts one client address gets per minute, checked before the
+   * directory is even called — so a flood never reaches its PBKDF2 derivation (F-3492). Keyed on the address, not
+   * the user id the request names, which is attacker-controlled and often public; see {@link AddressThrottle}. */
+  private static final int MAX_LOGIN_ATTEMPTS_PER_ADDRESS = 10;
+  private static final Duration LOGIN_ATTEMPT_WINDOW = Duration.ofMinutes(1);
   private static final Pattern USER_IDENTITY = Pattern.compile("/v1/users/([^/]+)/identity");
   private static final Pattern ALBUM = Pattern.compile("/v1/albums/([^/]+)");
   private static final Pattern MEMBERS = Pattern.compile("/v1/albums/([^/]+)/members");
@@ -50,6 +57,8 @@ public final class TesseraServer implements AutoCloseable {
   private final HttpServer http;
   private final ExecutorService executor = Executors.newFixedThreadPool(8);
   private final ObjectMapper json = new ObjectMapper();
+  private final AddressThrottle loginThrottle =
+      new AddressThrottle(MAX_LOGIN_ATTEMPTS_PER_ADDRESS, LOGIN_ATTEMPT_WINDOW, Clock.systemUTC());
 
   public TesseraServer(DirectoryService directory, int port) throws IOException {
     this.directory = directory;
@@ -97,6 +106,13 @@ public final class TesseraServer implements AutoCloseable {
       return null;
     }
     if (method.equals("POST") && path.equals("/v1/login")) {
+      loginThrottle.purgeIdle();
+      String address = exchange.getRemoteAddress().getAddress().getHostAddress();
+      if (!loginThrottle.tryConsume(address)) {
+        // Rejected before the request body is even read: no PBKDF2 derivation, whatever user id it names.
+        throw new DirectoryException(DirectoryException.Reason.RATE_LIMITED,
+            "too many login attempts from this address; wait a moment and try again");
+      }
       Wire.LoginRequest r = read(exchange, Wire.LoginRequest.class);
       return new Wire.LoginResponse(directory.login(r.userId(), chars(r.password())));
     }

@@ -4,7 +4,6 @@ import static dev.sobatista.tessera.core.directory.DirectoryException.Reason.BAD
 import static dev.sobatista.tessera.core.directory.DirectoryException.Reason.CONFLICT;
 import static dev.sobatista.tessera.core.directory.DirectoryException.Reason.FORBIDDEN;
 import static dev.sobatista.tessera.core.directory.DirectoryException.Reason.NOT_FOUND;
-import static dev.sobatista.tessera.core.directory.DirectoryException.Reason.RATE_LIMITED;
 import static dev.sobatista.tessera.core.directory.DirectoryException.Reason.UNAUTHENTICATED;
 
 import dev.sobatista.tessera.core.crypto.PublicIdentity;
@@ -31,6 +30,12 @@ import java.util.regex.Pattern;
  * The directory's rules, independent of any transport. {@link TesseraServer} exposes it over HTTP; tests call it
  * directly. All state is in memory and every method is {@code synchronized}: simple to reason about, and the directory
  * holds so little data that it doesn't need to be fast. Persistence is on the roadmap.
+ *
+ * <p>Login throttling lives one layer up, in {@link TesseraServer}, not here: the only identity a network attacker
+ * can't forge for free is their own client address, and this class has no notion of one (an in-process caller, e.g.
+ * {@code Member}, isn't a network attacker at all). An id-keyed throttle in this class would count against whatever
+ * user id the caller names — attacker-chosen and often public — letting anyone with no credentials lock a real
+ * account's login out indefinitely (F-3492 review).
  */
 public final class DirectoryService implements Directory {
 
@@ -40,18 +45,12 @@ public final class DirectoryService implements Directory {
   private static final Duration SESSION_TTL = Duration.ofHours(12);
   /** Oldest-evicted cap: a compromised or over-eager client can't pile up sessions forever (F-3492, follow-up to #2). */
   private static final int MAX_SESSIONS_PER_USER = 20;
-  /** Login throttling: caps how often {@code login} will run a PBKDF2 derivation for one user id, success or not —
-   * the actual cost the directory's global lock has to absorb (F-3492). */
-  private static final int MAX_LOGIN_ATTEMPTS = 10;
-  private static final Duration LOGIN_ATTEMPT_WINDOW = Duration.ofMinutes(1);
   private static final SecureRandom RANDOM = new SecureRandom();
 
   private record Account(PublicIdentity identity, Passwords.Hash password) {}
 
   /** {@code seq} is the creation order, used to find the oldest session of a user regardless of clock resolution. */
   private record Session(String userId, Instant expires, long seq) {}
-
-  private record LoginAttempts(Instant windowStart, int count) {}
 
   private static final class Album {
     final String id;
@@ -79,7 +78,6 @@ public final class DirectoryService implements Directory {
   private final Map<String, Account> accounts = new HashMap<>();
   private final Map<String, Session> sessions = new HashMap<>();
   private final Map<String, Album> albums = new HashMap<>();
-  private final Map<String, LoginAttempts> loginAttempts = new HashMap<>();
   private long sessionSeq = 0;
 
   public DirectoryService() {
@@ -124,11 +122,6 @@ public final class DirectoryService implements Directory {
   @Override
   public synchronized String login(String userId, char[] password) {
     try {
-      purgeStaleLoginAttempts();
-      if (throttled(userId)) {
-        // Checked before any PBKDF2 derivation: this is what keeps a login flood from hogging the global lock.
-        throw new DirectoryException(RATE_LIMITED, "too many login attempts; wait a moment and try again");
-      }
       Account account = userId == null ? null : accounts.get(userId);
       boolean ok;
       if (account == null) {
@@ -292,29 +285,6 @@ public final class DirectoryService implements Directory {
     while (mine.size() >= MAX_SESSIONS_PER_USER) {
       sessions.remove(mine.remove(0).getKey());
     }
-  }
-
-  /** Drops login-attempt windows that have expired, so usernames nobody has tried for a while don't pile up. */
-  private void purgeStaleLoginAttempts() {
-    Instant now = clock.instant();
-    loginAttempts.values().removeIf(a -> now.isAfter(a.windowStart().plus(LOGIN_ATTEMPT_WINDOW)));
-  }
-
-  /** Records this attempt and says whether {@code userId} (whatever was sent, real account or not) has already made
-   * {@code MAX_LOGIN_ATTEMPTS} within the current window. Caller holds the lock. */
-  private boolean throttled(String userId) {
-    String key = userId == null ? "" : userId;
-    Instant now = clock.instant();
-    LoginAttempts existing = loginAttempts.get(key);
-    if (existing == null || now.isAfter(existing.windowStart().plus(LOGIN_ATTEMPT_WINDOW))) {
-      loginAttempts.put(key, new LoginAttempts(now, 1));
-      return false;
-    }
-    if (existing.count() >= MAX_LOGIN_ATTEMPTS) {
-      return true;
-    }
-    loginAttempts.put(key, new LoginAttempts(existing.windowStart(), existing.count() + 1));
-    return false;
   }
 
   private String caller(String token) {
