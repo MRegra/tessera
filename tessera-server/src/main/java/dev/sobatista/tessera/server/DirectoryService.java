@@ -16,6 +16,7 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Base64;
+import java.util.Comparator;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
@@ -29,6 +30,12 @@ import java.util.regex.Pattern;
  * The directory's rules, independent of any transport. {@link TesseraServer} exposes it over HTTP; tests call it
  * directly. All state is in memory and every method is {@code synchronized}: simple to reason about, and the directory
  * holds so little data that it doesn't need to be fast. Persistence is on the roadmap.
+ *
+ * <p>Login throttling lives one layer up, in {@link TesseraServer}, not here: the only identity a network attacker
+ * can't forge for free is their own client address, and this class has no notion of one (an in-process caller, e.g.
+ * {@code Member}, isn't a network attacker at all). An id-keyed throttle in this class would count against whatever
+ * user id the caller names — attacker-chosen and often public — letting anyone with no credentials lock a real
+ * account's login out indefinitely (F-3492 review).
  */
 public final class DirectoryService implements Directory {
 
@@ -36,11 +43,14 @@ public final class DirectoryService implements Directory {
   private static final int MIN_PASSWORD = 10;
   private static final int MAX_POINTER = 512;
   private static final Duration SESSION_TTL = Duration.ofHours(12);
+  /** Oldest-evicted cap: a compromised or over-eager client can't pile up sessions forever (F-3492, follow-up to #2). */
+  private static final int MAX_SESSIONS_PER_USER = 20;
   private static final SecureRandom RANDOM = new SecureRandom();
 
   private record Account(PublicIdentity identity, Passwords.Hash password) {}
 
-  private record Session(String userId, Instant expires) {}
+  /** {@code seq} is the creation order, used to find the oldest session of a user regardless of clock resolution. */
+  private record Session(String userId, Instant expires, long seq) {}
 
   private static final class Album {
     final String id;
@@ -68,6 +78,7 @@ public final class DirectoryService implements Directory {
   private final Map<String, Account> accounts = new HashMap<>();
   private final Map<String, Session> sessions = new HashMap<>();
   private final Map<String, Album> albums = new HashMap<>();
+  private long sessionSeq = 0;
 
   public DirectoryService() {
     this(Passwords.DEFAULT_ITERATIONS, Clock.systemUTC());
@@ -123,10 +134,11 @@ public final class DirectoryService implements Directory {
         throw new DirectoryException(UNAUTHENTICATED, "wrong user id or password"); // never says which
       }
       purgeExpiredSessions();
+      evictOldestSessionIfAtCap(userId);
       byte[] token = new byte[32];
       RANDOM.nextBytes(token);
       String encoded = Base64.getUrlEncoder().withoutPadding().encodeToString(token);
-      sessions.put(encoded, new Session(userId, clock.instant().plus(SESSION_TTL)));
+      sessions.put(encoded, new Session(userId, clock.instant().plus(SESSION_TTL), sessionSeq++));
       return encoded;
     } finally {
       if (password != null) {
@@ -256,6 +268,23 @@ public final class DirectoryService implements Directory {
   /** Number of stored sessions, expired or not. For tests. */
   synchronized int sessionCount() {
     return sessions.size();
+  }
+
+  /** Number of stored sessions for one user, expired or not. For tests. */
+  synchronized int sessionCountFor(String userId) {
+    return (int) sessions.values().stream().filter(s -> s.userId().equals(userId)).count();
+  }
+
+  /** Keeps at most {@code MAX_SESSIONS_PER_USER - 1} of {@code userId}'s sessions, evicting the oldest first, so the
+   * login about to happen has room for one more. Caller holds the lock. */
+  private void evictOldestSessionIfAtCap(String userId) {
+    List<Map.Entry<String, Session>> mine = new ArrayList<>(sessions.entrySet().stream()
+        .filter(e -> e.getValue().userId().equals(userId))
+        .sorted(Comparator.comparingLong(e -> e.getValue().seq()))
+        .toList());
+    while (mine.size() >= MAX_SESSIONS_PER_USER) {
+      sessions.remove(mine.remove(0).getKey());
+    }
   }
 
   private String caller(String token) {

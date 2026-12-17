@@ -10,6 +10,8 @@ import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
+import java.time.Clock;
+import java.time.Duration;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.regex.Matcher;
@@ -35,10 +37,30 @@ import java.util.regex.Pattern;
  *
  * <p>Plain HTTP on purpose for the demo; in any real deployment put it behind TLS (a reverse proxy is enough).
  * Everything sensitive is already end-to-end encrypted, but session tokens and passwords are not.
+ *
+ * <p><b>Reverse proxies and the per-address throttles.</b> {@link #clientKey} keys both the login and the
+ * registration throttle on the caller's own socket address by default — the one thing an attacker can't get for
+ * free. Behind a reverse proxy (the deployment this class's javadoc recommends), every request's socket address is
+ * the proxy's, not the real client's, so that default collapses every caller into one shared budget: an attacker
+ * with no credentials could burn it and rate-limit every other client behind the same hop (F-3492 adversary
+ * finding). Deployments behind a proxy must pass {@code trustForwardedFor = true} to the constructor <i>and</i>
+ * configure the proxy to set {@code X-Forwarded-For} to the address it actually accepted the connection from,
+ * overwriting rather than appending to anything the client sent — see SECURITY.md. Never enable it otherwise: an
+ * unauthenticated client could then pick any throttle key it likes, including a victim's.
  */
 public final class TesseraServer implements AutoCloseable {
 
   private static final int MAX_BODY = 1 << 20;
+  /** Login throttling: caps how many login attempts one client address gets per minute, checked before the
+   * directory is even called — so a flood never reaches its PBKDF2 derivation (F-3492). Keyed on the address, not
+   * the user id the request names, which is attacker-controlled and often public; see {@link AddressThrottle}. */
+  private static final int MAX_LOGIN_ATTEMPTS_PER_ADDRESS = 10;
+  private static final Duration LOGIN_ATTEMPT_WINDOW = Duration.ofMinutes(1);
+  /** Registration throttling: the same defence as the login one, for the same reason — {@code register} also runs a
+   * full PBKDF2 derivation under the directory's single lock, for an id a flood can always make brand new, so it
+   * needs its own per-address cap rather than inheriting the login one (F-3492 adversary finding). */
+  private static final int MAX_REGISTER_ATTEMPTS_PER_ADDRESS = 10;
+  private static final Duration REGISTER_ATTEMPT_WINDOW = Duration.ofMinutes(1);
   private static final Pattern USER_IDENTITY = Pattern.compile("/v1/users/([^/]+)/identity");
   private static final Pattern ALBUM = Pattern.compile("/v1/albums/([^/]+)");
   private static final Pattern MEMBERS = Pattern.compile("/v1/albums/([^/]+)/members");
@@ -48,11 +70,26 @@ public final class TesseraServer implements AutoCloseable {
 
   private final DirectoryService directory;
   private final HttpServer http;
+  private final boolean trustForwardedFor;
   private final ExecutorService executor = Executors.newFixedThreadPool(8);
   private final ObjectMapper json = new ObjectMapper();
+  private final AddressThrottle loginThrottle =
+      new AddressThrottle(MAX_LOGIN_ATTEMPTS_PER_ADDRESS, LOGIN_ATTEMPT_WINDOW, Clock.systemUTC());
+  private final AddressThrottle registerThrottle =
+      new AddressThrottle(MAX_REGISTER_ATTEMPTS_PER_ADDRESS, REGISTER_ATTEMPT_WINDOW, Clock.systemUTC());
 
   public TesseraServer(DirectoryService directory, int port) throws IOException {
+    this(directory, port, false);
+  }
+
+  /**
+   * @param trustForwardedFor opt-in, off by default: trust {@code X-Forwarded-For} (set by a reverse proxy you
+   *     control) as the real client address for throttling, instead of the socket address. See the class javadoc
+   *     and SECURITY.md before enabling this.
+   */
+  public TesseraServer(DirectoryService directory, int port, boolean trustForwardedFor) throws IOException {
     this.directory = directory;
+    this.trustForwardedFor = trustForwardedFor;
     this.http = HttpServer.create(new InetSocketAddress("127.0.0.1", port), 0);
     http.createContext("/v1/", this::handle);
     http.setExecutor(executor);
@@ -91,12 +128,25 @@ public final class TesseraServer implements AutoCloseable {
   private Object route(String method, String path, HttpExchange exchange) throws IOException {
     Matcher m;
     if (method.equals("POST") && path.equals("/v1/register")) {
+      registerThrottle.purgeIdle();
+      if (!registerThrottle.tryConsume(clientKey(exchange))) {
+        // Rejected before the request body is even read: no PBKDF2 derivation, whatever user id it names — a flood
+        // of brand-new ids can't hammer the directory's lock any more than a flood of login attempts can (F-3492).
+        throw new DirectoryException(DirectoryException.Reason.RATE_LIMITED,
+            "too many registration attempts from this address; wait a moment and try again");
+      }
       Wire.RegisterRequest r = read(exchange, Wire.RegisterRequest.class);
       directory.register(r.userId(), chars(r.password()),
           dev.sobatista.tessera.core.crypto.PublicIdentity.decode(r.userId(), r.encryptionKey(), r.signingKey()));
       return null;
     }
     if (method.equals("POST") && path.equals("/v1/login")) {
+      loginThrottle.purgeIdle();
+      if (!loginThrottle.tryConsume(clientKey(exchange))) {
+        // Rejected before the request body is even read: no PBKDF2 derivation, whatever user id it names.
+        throw new DirectoryException(DirectoryException.Reason.RATE_LIMITED,
+            "too many login attempts from this address; wait a moment and try again");
+      }
       Wire.LoginRequest r = read(exchange, Wire.LoginRequest.class);
       return new Wire.LoginResponse(directory.login(r.userId(), chars(r.password())));
     }
@@ -132,6 +182,25 @@ public final class TesseraServer implements AutoCloseable {
       return toWire(directory.album(token, m.group(1)));
     }
     throw new DirectoryException(DirectoryException.Reason.NOT_FOUND, "no such endpoint: " + method + " " + path);
+  }
+
+  /** The key the login/register throttles use for one caller; see the class javadoc for when {@code
+   * trustForwardedFor} is safe to enable and why it is off by default. */
+  private String clientKey(HttpExchange exchange) {
+    if (trustForwardedFor) {
+      // The RIGHTMOST entry of the last X-Forwarded-For header is the one the trusted proxy itself wrote (the
+      // address it accepted the connection from). Everything to its left is client-supplied whenever the proxy
+      // appends ($proxy_add_x_forwarded_for), so the leftmost entry would let a caller pick any throttle key.
+      java.util.List<String> headers = exchange.getRequestHeaders().get("X-Forwarded-For");
+      if (headers != null && !headers.isEmpty()) {
+        String last = headers.get(headers.size() - 1);
+        String hop = last.substring(last.lastIndexOf(',') + 1).trim();
+        if (!hop.isEmpty()) {
+          return hop;
+        }
+      }
+    }
+    return exchange.getRemoteAddress().getAddress().getHostAddress();
   }
 
   private static Wire.AlbumResponse toWire(AlbumView v) {
@@ -177,12 +246,16 @@ public final class TesseraServer implements AutoCloseable {
       case FORBIDDEN -> 403;
       case NOT_FOUND -> 404;
       case CONFLICT -> 409;
+      case RATE_LIMITED -> 429;
     };
   }
 
   public static void main(String[] args) throws IOException {
     int port = args.length > 0 ? Integer.parseInt(args[0]) : 8640;
-    TesseraServer server = new TesseraServer(new DirectoryService(), port).start();
+    // Behind a reverse proxy set TESSERA_TRUST_FORWARDED_FOR=true (see SECURITY.md); without it every client
+    // shares the proxy's address and therefore one login/register throttle budget.
+    boolean trustForwardedFor = "true".equalsIgnoreCase(System.getenv("TESSERA_TRUST_FORWARDED_FOR"));
+    TesseraServer server = new TesseraServer(new DirectoryService(), port, trustForwardedFor).start();
     System.out.println("tessera directory listening on http://127.0.0.1:" + server.port() + "/v1/");
   }
 }

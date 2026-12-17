@@ -112,6 +112,25 @@ class DirectoryServiceTest {
   }
 
   @Test
+  void loginCapsSessionsPerUserEvictingTheOldestFirst() {
+    MutableClock clock = new MutableClock();
+    DirectoryService timed = new DirectoryService(1_000, clock);
+    char[] pw = "correct horse battery".toCharArray();
+    timed.register("alice", pw.clone(), Identity.generate("alice").publicIdentity());
+    String oldest = timed.login("alice", pw.clone());
+    // One login per minute: well outside the 12h session TTL's expiry window, so this is only exercising the
+    // per-user session cap (login throttling is a transport-layer concern now; see AddressThrottleTest).
+    String newest = oldest;
+    for (int i = 0; i < 25; i++) {
+      clock.advance(Duration.ofMinutes(1));
+      newest = timed.login("alice", pw.clone());
+    }
+    assertEquals(20, timed.sessionCountFor("alice")); // capped, not 26
+    assertEquals(UNAUTHENTICATED, assertThrows(DirectoryException.class, () -> timed.myAlbums(oldest)).reason());
+    timed.myAlbums(newest); // still valid
+  }
+
+  @Test
   void nonMembersCannotEvenSeeThatAnAlbumExists() {
     String alice = signUp("alice");
     String eve = signUp("eve");
