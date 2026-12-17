@@ -188,9 +188,16 @@ public final class TesseraServer implements AutoCloseable {
    * trustForwardedFor} is safe to enable and why it is off by default. */
   private String clientKey(HttpExchange exchange) {
     if (trustForwardedFor) {
-      String forwardedFor = exchange.getRequestHeaders().getFirst("X-Forwarded-For");
-      if (forwardedFor != null && !forwardedFor.isBlank()) {
-        return forwardedFor.split(",", 2)[0].trim();
+      // The RIGHTMOST entry of the last X-Forwarded-For header is the one the trusted proxy itself wrote (the
+      // address it accepted the connection from). Everything to its left is client-supplied whenever the proxy
+      // appends ($proxy_add_x_forwarded_for), so the leftmost entry would let a caller pick any throttle key.
+      java.util.List<String> headers = exchange.getRequestHeaders().get("X-Forwarded-For");
+      if (headers != null && !headers.isEmpty()) {
+        String last = headers.get(headers.size() - 1);
+        String hop = last.substring(last.lastIndexOf(',') + 1).trim();
+        if (!hop.isEmpty()) {
+          return hop;
+        }
       }
     }
     return exchange.getRemoteAddress().getAddress().getHostAddress();
@@ -245,7 +252,10 @@ public final class TesseraServer implements AutoCloseable {
 
   public static void main(String[] args) throws IOException {
     int port = args.length > 0 ? Integer.parseInt(args[0]) : 8640;
-    TesseraServer server = new TesseraServer(new DirectoryService(), port).start();
+    // Behind a reverse proxy set TESSERA_TRUST_FORWARDED_FOR=true (see SECURITY.md); without it every client
+    // shares the proxy's address and therefore one login/register throttle budget.
+    boolean trustForwardedFor = "true".equalsIgnoreCase(System.getenv("TESSERA_TRUST_FORWARDED_FOR"));
+    TesseraServer server = new TesseraServer(new DirectoryService(), port, trustForwardedFor).start();
     System.out.println("tessera directory listening on http://127.0.0.1:" + server.port() + "/v1/");
   }
 }

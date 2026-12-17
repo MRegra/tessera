@@ -63,6 +63,20 @@ class TrustedProxyThrottleTest {
     assertEquals(200, login("10.0.0.6", "bob", "bob's very own password!").statusCode());
   }
 
+  @Test
+  void clientCannotPickItsThrottleKeyThroughAnAppendingProxy() throws Exception {
+    // nginx's default $proxy_add_x_forwarded_for appends the real address after whatever the client sent. The
+    // attacker rotates a spoofed left-hand entry on every request; the proxy-written rightmost entry stays the
+    // same, so the flood still lands in one budget and is cut off after 10 attempts.
+    for (int i = 0; i < 10; i++) {
+      assertEquals(401, login("198.51.100." + i + ", 10.0.0.9", "nobody-" + i, "wrong password").statusCode());
+    }
+    assertEquals(429, login("198.51.100.77, 10.0.0.9", "nobody-10", "wrong password").statusCode());
+
+    // and spoofing a victim's address on the left does not spend the victim's budget
+    assertEquals(200, login("10.0.0.9, 10.0.0.5", "alice", "alice's own long password").statusCode());
+  }
+
   private HttpResponse<String> login(String forwardedFor, String userId, String password) throws Exception {
     String body = json.writeValueAsString(new Wire.LoginRequest(userId, password));
     HttpRequest request = HttpRequest.newBuilder(base.resolve("/v1/login"))

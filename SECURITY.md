@@ -29,10 +29,12 @@ that proxy**: an attacker with no credentials could send wrong-password logins a
 cost of nothing but their own share of that budget (F-3492).
 
 To fix this, you must do **both**:
-1. Configure your reverse proxy to set `X-Forwarded-For` to the address it actually accepted the connection from —
-   **overwriting**, never appending to, anything the client sent. (`proxy_set_header X-Forwarded-For $remote_addr;`
-   in nginx; most other proxies have an equivalent "set" rather than "append" directive.)
-2. Construct `TesseraServer` with `trustForwardedFor = true`.
+1. Put exactly **one** reverse proxy you control in front of the server, and have it write the address it actually
+   accepted the connection from into `X-Forwarded-For`. The server keys on the **rightmost** entry, the one that
+   proxy wrote, so both "set" (`proxy_set_header X-Forwarded-For $remote_addr;`) and nginx's default "append"
+   (`$proxy_add_x_forwarded_for`) are safe: anything a client puts in the header ends up to the left and is ignored.
+2. Start the server with `TESSERA_TRUST_FORWARDED_FOR=true` (or construct `TesseraServer` with
+   `trustForwardedFor = true` when embedding it).
 
 **Never** set `trustForwardedFor = true` unless your proxy does this. If the header can reach the server unmodified
 from the client, or appended to by a chain of more than one hop you don't control, an unauthenticated client can
