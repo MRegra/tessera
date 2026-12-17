@@ -15,18 +15,23 @@ All notable changes to Tessera are documented here. The format follows
 - HTTP server: the same per-client-address throttle now also guards `/v1/register` (10 attempts per minute), so an
   unauthenticated flood of brand-new user ids can no longer force repeated full PBKDF2 derivations under the
   directory's lock either (F-3492).
-- HTTP server: an explicit, opt-in `trustForwardedFor` constructor flag reads the real client address from
-  `X-Forwarded-For` for both throttles, for deployments behind a reverse proxy that is configured to set (never
-  append to) that header. Off by default — see SECURITY.md.
+- HTTP server: an explicit, opt-in `trustForwardedFor` constructor flag (or `TESSERA_TRUST_FORWARDED_FOR=true` for
+  the shipped `main`) reads the real client address from the **rightmost** entry of `X-Forwarded-For` for both
+  throttles, for deployments behind a single reverse proxy you control. Off by default — see SECURITY.md.
 
 ### Fixed
 - Directory server: expired sessions are purged on login, so tokens that are never presented again no longer
   accumulate in memory.
 - HTTP server: the login/register throttles previously keyed on the caller's socket address with no way to say
-  otherwise. Behind a reverse proxy that address is the proxy's for every client, which collapsed the per-client cap
-  into one budget shared by all of them — an unauthenticated attacker could burn it and rate-limit every account's
-  login. Documented and fixed via the `trustForwardedFor` opt-in above; the previous claim that the throttle alone
-  made a flood harmless "whatever topology" is corrected accordingly in docs/SPEC.md.
+  otherwise, and the shipped `main` had no way to turn the opt-in on even when a proxy was configured correctly —
+  so the shared-bucket problem persisted in the one deployment the opt-in was written for. `main` now reads
+  `TESSERA_TRUST_FORWARDED_FOR`. Documented and fixed via the `trustForwardedFor` opt-in above; the previous claim
+  that the throttle alone made a flood harmless "whatever topology" is corrected accordingly in docs/SPEC.md.
+- HTTP server: the `trustForwardedFor` opt-in previously keyed on the **leftmost** `X-Forwarded-For` entry, which is
+  client-supplied whenever the proxy appends rather than overwrites the header (nginx's default
+  `$proxy_add_x_forwarded_for`) — letting a caller rotate it to bypass the throttle entirely or spend a victim's
+  budget. It now keys on the rightmost entry, the one the trusted proxy itself wrote, which is safe under both
+  "set" and "append" proxy configurations.
 
 ## [0.1.0] - 2026-10-11
 ### Added
