@@ -177,6 +177,7 @@ public final class TesseraServer implements AutoCloseable {
       case FORBIDDEN -> 403;
       case NOT_FOUND -> 404;
       case CONFLICT -> 409;
+      case RATE_LIMITED -> 429;
     };
   }
 

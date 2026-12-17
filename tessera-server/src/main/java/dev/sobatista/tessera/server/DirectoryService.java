@@ -4,6 +4,7 @@ import static dev.sobatista.tessera.core.directory.DirectoryException.Reason.BAD
 import static dev.sobatista.tessera.core.directory.DirectoryException.Reason.CONFLICT;
 import static dev.sobatista.tessera.core.directory.DirectoryException.Reason.FORBIDDEN;
 import static dev.sobatista.tessera.core.directory.DirectoryException.Reason.NOT_FOUND;
+import static dev.sobatista.tessera.core.directory.DirectoryException.Reason.RATE_LIMITED;
 import static dev.sobatista.tessera.core.directory.DirectoryException.Reason.UNAUTHENTICATED;
 
 import dev.sobatista.tessera.core.crypto.PublicIdentity;
@@ -16,6 +17,7 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Base64;
+import java.util.Comparator;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
@@ -36,11 +38,20 @@ public final class DirectoryService implements Directory {
   private static final int MIN_PASSWORD = 10;
   private static final int MAX_POINTER = 512;
   private static final Duration SESSION_TTL = Duration.ofHours(12);
+  /** Oldest-evicted cap: a compromised or over-eager client can't pile up sessions forever (F-3492, follow-up to #2). */
+  private static final int MAX_SESSIONS_PER_USER = 20;
+  /** Login throttling: caps how often {@code login} will run a PBKDF2 derivation for one user id, success or not —
+   * the actual cost the directory's global lock has to absorb (F-3492). */
+  private static final int MAX_LOGIN_ATTEMPTS = 10;
+  private static final Duration LOGIN_ATTEMPT_WINDOW = Duration.ofMinutes(1);
   private static final SecureRandom RANDOM = new SecureRandom();
 
   private record Account(PublicIdentity identity, Passwords.Hash password) {}
 
-  private record Session(String userId, Instant expires) {}
+  /** {@code seq} is the creation order, used to find the oldest session of a user regardless of clock resolution. */
+  private record Session(String userId, Instant expires, long seq) {}
+
+  private record LoginAttempts(Instant windowStart, int count) {}
 
   private static final class Album {
     final String id;
@@ -68,6 +79,8 @@ public final class DirectoryService implements Directory {
   private final Map<String, Account> accounts = new HashMap<>();
   private final Map<String, Session> sessions = new HashMap<>();
   private final Map<String, Album> albums = new HashMap<>();
+  private final Map<String, LoginAttempts> loginAttempts = new HashMap<>();
+  private long sessionSeq = 0;
 
   public DirectoryService() {
     this(Passwords.DEFAULT_ITERATIONS, Clock.systemUTC());
@@ -111,6 +124,11 @@ public final class DirectoryService implements Directory {
   @Override
   public synchronized String login(String userId, char[] password) {
     try {
+      purgeStaleLoginAttempts();
+      if (throttled(userId)) {
+        // Checked before any PBKDF2 derivation: this is what keeps a login flood from hogging the global lock.
+        throw new DirectoryException(RATE_LIMITED, "too many login attempts; wait a moment and try again");
+      }
       Account account = userId == null ? null : accounts.get(userId);
       boolean ok;
       if (account == null) {
@@ -123,10 +141,11 @@ public final class DirectoryService implements Directory {
         throw new DirectoryException(UNAUTHENTICATED, "wrong user id or password"); // never says which
       }
       purgeExpiredSessions();
+      evictOldestSessionIfAtCap(userId);
       byte[] token = new byte[32];
       RANDOM.nextBytes(token);
       String encoded = Base64.getUrlEncoder().withoutPadding().encodeToString(token);
-      sessions.put(encoded, new Session(userId, clock.instant().plus(SESSION_TTL)));
+      sessions.put(encoded, new Session(userId, clock.instant().plus(SESSION_TTL), sessionSeq++));
       return encoded;
     } finally {
       if (password != null) {
@@ -256,6 +275,46 @@ public final class DirectoryService implements Directory {
   /** Number of stored sessions, expired or not. For tests. */
   synchronized int sessionCount() {
     return sessions.size();
+  }
+
+  /** Number of stored sessions for one user, expired or not. For tests. */
+  synchronized int sessionCountFor(String userId) {
+    return (int) sessions.values().stream().filter(s -> s.userId().equals(userId)).count();
+  }
+
+  /** Keeps at most {@code MAX_SESSIONS_PER_USER - 1} of {@code userId}'s sessions, evicting the oldest first, so the
+   * login about to happen has room for one more. Caller holds the lock. */
+  private void evictOldestSessionIfAtCap(String userId) {
+    List<Map.Entry<String, Session>> mine = new ArrayList<>(sessions.entrySet().stream()
+        .filter(e -> e.getValue().userId().equals(userId))
+        .sorted(Comparator.comparingLong(e -> e.getValue().seq()))
+        .toList());
+    while (mine.size() >= MAX_SESSIONS_PER_USER) {
+      sessions.remove(mine.remove(0).getKey());
+    }
+  }
+
+  /** Drops login-attempt windows that have expired, so usernames nobody has tried for a while don't pile up. */
+  private void purgeStaleLoginAttempts() {
+    Instant now = clock.instant();
+    loginAttempts.values().removeIf(a -> now.isAfter(a.windowStart().plus(LOGIN_ATTEMPT_WINDOW)));
+  }
+
+  /** Records this attempt and says whether {@code userId} (whatever was sent, real account or not) has already made
+   * {@code MAX_LOGIN_ATTEMPTS} within the current window. Caller holds the lock. */
+  private boolean throttled(String userId) {
+    String key = userId == null ? "" : userId;
+    Instant now = clock.instant();
+    LoginAttempts existing = loginAttempts.get(key);
+    if (existing == null || now.isAfter(existing.windowStart().plus(LOGIN_ATTEMPT_WINDOW))) {
+      loginAttempts.put(key, new LoginAttempts(now, 1));
+      return false;
+    }
+    if (existing.count() >= MAX_LOGIN_ATTEMPTS) {
+      return true;
+    }
+    loginAttempts.put(key, new LoginAttempts(existing.windowStart(), existing.count() + 1));
+    return false;
   }
 
   private String caller(String token) {

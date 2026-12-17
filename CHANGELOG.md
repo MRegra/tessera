@@ -5,6 +5,11 @@ All notable changes to Tessera are documented here. The format follows
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
+### Added
+- Directory server: a per-user cap of 20 live sessions (oldest evicted first) and login throttling (10 attempts
+  per user id per minute, success or not), so an authenticated user — or anyone holding valid credentials — can no
+  longer create unlimited sessions or flood the directory's PBKDF2 derivation.
+
 ### Fixed
 - Directory server: expired sessions are purged on login, so tokens that are never presented again no longer
   accumulate in memory.
