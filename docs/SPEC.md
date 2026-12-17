@@ -34,7 +34,10 @@ disagree, that's a bug.
 ## Operations
 
 - **Sign up**: the member generates their identity locally, registers (user id, password, public identity), logs in.
-  Passwords are ≥ 10 characters; the directory stores PBKDF2-HMAC-SHA256 (600,000 iterations, 16-byte salt).
+  Passwords are ≥ 10 characters; the directory stores PBKDF2-HMAC-SHA256 (600,000 iterations, 16-byte salt). Over
+  HTTP, the server also caps each **client address** to 10 registration attempts per minute, checked before the
+  request is even read: `register` runs the same PBKDF2 derivation under the directory's single lock as login does,
+  for an id a flood can always make brand new, so it needs the same defence (F-3492).
 - **Log in**: returns a random 256-bit session token, valid 12 hours. A wrong password and an unknown user produce the
   same error and take the same time. A user id is capped at 20 live sessions, oldest evicted first, so a flood of
   successful logins can't pile them up. Over HTTP, the server also caps each **client address** to 10 login attempts
@@ -42,6 +45,11 @@ disagree, that's a bug.
   hammer the PBKDF2 derivation behind the directory's single lock. The throttle is keyed on the address rather than
   the user id the request names, because that id is attacker-controlled and often public: an id-keyed throttle would
   let anyone lock a real account out of login for good.
+
+  Both throttles key on the caller's socket address by default. Behind a reverse proxy, that address is the proxy's
+  for every client, which collapses the per-client cap into one budget shared by everyone behind that hop unless the
+  deployment enables the documented `trustForwardedFor` opt-in and configures the proxy to report the real client
+  address — see [SECURITY.md](../SECURITY.md#loginregistration-throttling-behind-a-reverse-proxy).
 - **Create album**: the client generates the epoch-1 key and sends it wrapped for itself. The caller is the owner and
   the first member.
 - **Invite** (owner): the owner wraps **every epoch** it holds for the new member, so they can read the album's whole

@@ -12,10 +12,21 @@ All notable changes to Tessera are documented here. The format follows
   is even read), so a flood of login attempts can't hammer the directory's PBKDF2 derivation. Keyed on the address,
   not the user id named in the request — that id is attacker-controlled and often public, so throttling by it would
   let anyone lock a real account out of login indefinitely.
+- HTTP server: the same per-client-address throttle now also guards `/v1/register` (10 attempts per minute), so an
+  unauthenticated flood of brand-new user ids can no longer force repeated full PBKDF2 derivations under the
+  directory's lock either (F-3492).
+- HTTP server: an explicit, opt-in `trustForwardedFor` constructor flag reads the real client address from
+  `X-Forwarded-For` for both throttles, for deployments behind a reverse proxy that is configured to set (never
+  append to) that header. Off by default — see SECURITY.md.
 
 ### Fixed
 - Directory server: expired sessions are purged on login, so tokens that are never presented again no longer
   accumulate in memory.
+- HTTP server: the login/register throttles previously keyed on the caller's socket address with no way to say
+  otherwise. Behind a reverse proxy that address is the proxy's for every client, which collapsed the per-client cap
+  into one budget shared by all of them — an unauthenticated attacker could burn it and rate-limit every account's
+  login. Documented and fixed via the `trustForwardedFor` opt-in above; the previous claim that the throttle alone
+  made a flood harmless "whatever topology" is corrected accordingly in docs/SPEC.md.
 
 ## [0.1.0] - 2026-10-11
 ### Added

@@ -16,3 +16,25 @@ rollback-protected, and removed members lose access to new content. The full thr
 Known limits of `0.1.0`, by design for the demo: the directory speaks **plain HTTP** (deploy it behind TLS), keeps its
 state **in memory**, and members learn each other's public keys from the directory (compare fingerprints out of
 band). These are on the [roadmap](ROADMAP.md).
+
+## Login/registration throttling behind a reverse proxy
+`TesseraServer` caps how many `/v1/login` and `/v1/register` attempts it will accept per minute from one client
+address, so a flood can't force repeated PBKDF2 derivations under the directory's single lock (see
+[docs/SPEC.md](docs/SPEC.md#operations)). By default that key is the caller's own socket address — the one thing an
+attacker can't get for free.
+
+**If you deploy behind a reverse proxy** (as recommended above), every request's socket address is the proxy's, not
+the real client's. Left on its default, the throttle then collapses into **one budget shared by every client behind
+that proxy**: an attacker with no credentials could send wrong-password logins and rate-limit every account, at the
+cost of nothing but their own share of that budget (F-3492).
+
+To fix this, you must do **both**:
+1. Configure your reverse proxy to set `X-Forwarded-For` to the address it actually accepted the connection from —
+   **overwriting**, never appending to, anything the client sent. (`proxy_set_header X-Forwarded-For $remote_addr;`
+   in nginx; most other proxies have an equivalent "set" rather than "append" directive.)
+2. Construct `TesseraServer` with `trustForwardedFor = true`.
+
+**Never** set `trustForwardedFor = true` unless your proxy does this. If the header can reach the server unmodified
+from the client, or appended to by a chain of more than one hop you don't control, an unauthenticated client can
+put any value it likes in it — including a victim's real address — and target that victim's throttle budget
+directly, which is worse than the shared-bucket problem this setting exists to fix.
